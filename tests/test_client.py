@@ -4,6 +4,10 @@
 PublicDataReader 메타(meta_dict)만 쓰므로 네트워크 없이 가능하다.
 """
 
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pandas as pd
 import pytest
 
@@ -385,3 +389,76 @@ def test_ttl_cache_lru_eviction():
     cache.set("c", 3)            # maxsize 초과 → 가장 오래 안 쓴 b 퇴출
     assert cache.get("b") is None
     assert cache.get("a") == 1 and cache.get("c") == 3
+
+
+def test_cache_byte_budget_accounts_for_lru_replacement_and_expiry():
+    limit = sys.getsizeof(b"abc") * 2
+    cache = client_mod._TTLCache(max_bytes=limit)
+    cache.set("a", b"abc")
+    cache.set("b", b"abc")
+    cache.set("a", b"ab")
+    assert cache._bytes == limit - 1
+    cache.set("c", b"abc")
+    assert cache.get("b") is None
+    assert cache.get("a") == b"ab"
+    cache.set("c", b"x" * (limit + 1))
+    assert cache.get("c") is None
+    assert cache.get("a") == b"ab"
+    cache.ttl = -1
+    assert cache.get("a") is None
+    assert cache._bytes == 0
+
+
+def test_page_cache_round_trip_isolates_nested_data(monkeypatch):
+    c = ArchHubClient("k")
+    row = {"name": "자양동", "code": "0012", "area": 0.125, "misc": [None, 1]}
+    j = _resp({"header": {"resultCode": "00"},
+               "body": {"totalCount": 52, "items": {"item": row}}})
+    monkeypatch.setattr(c._session, "get", lambda *a, **k: FakeResp(j))
+    df, _ = c._request_page("http://x", {})
+    df.at[0, "misc"][1] = 9
+    copy, total = c._request_page("http://x", {})
+    assert copy.to_dict("records") == [{**row, "misc": [None, 1]}]
+    assert c.api_calls == 1 and total == 52
+    assert isinstance(c._cache.get(("http://x", ())), bytes)
+
+
+def test_concurrent_region_initialization_shares_table(monkeypatch):
+    c = _reorg_client(monkeypatch)
+    original = c._load_bdong_json
+    entered, release = threading.Event(), threading.Event()
+
+    def load():
+        entered.set()
+        assert release.wait(5)
+        return original()
+
+    monkeypatch.setattr(c, "_load_bdong_json", load)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(c.bdong_table)
+        assert entered.wait(5)
+        second = pool.submit(c.bdong_table)
+        release.set()
+        assert first.result() is second.result()
+
+
+def test_bulk_queue_respects_deadline_and_does_not_block_single_pages(monkeypatch):
+    c = ArchHubClient("k")
+    monkeypatch.setattr(client_mod, "FETCH_ALL_DEADLINE_S", 0)
+    monkeypatch.setattr(c._session, "get", lambda *a, **k: FakeResp(_ok_resp()))
+    args = ("ledger", "표제부", "11215", "10500")
+    with c._bulk_slots, c._bulk_slots:
+        with pytest.raises(ArchHubError, match="대기"):
+            c.query(*args, fetch_all=True)
+        assert c.api_calls == 0
+        assert c.query(*args, translate=False)[1] == 1
+
+
+def test_bulk_query_releases_slot_on_error(monkeypatch):
+    c = ArchHubClient("k")
+    monkeypatch.setattr(c._session, "get", lambda *a, **k: FakeResp(raise_json=True))
+    with pytest.raises(ArchHubError):
+        c.query("ledger", "표제부", "11215", "10500", fetch_all=True)
+    assert c._bulk_slots.acquire(blocking=False)
+    assert c._bulk_slots.acquire(blocking=False)
+    assert not c._bulk_slots.acquire(blocking=False)
