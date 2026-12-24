@@ -11,8 +11,10 @@ import datetime
 import json
 import logging
 import os
+import sys
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
@@ -68,6 +70,7 @@ FETCH_ALL_DEADLINE_S = 60           # 동 전체 수집 총 시간 상한(초) �
 # 같은 페이지 재요청 시 외부 API 호출·일일 캡 소모를 모두 절약한다.
 CACHE_TTL_S = 6 * 3600
 CACHE_MAX_ENTRIES = 512
+CACHE_MAX_BYTES = 8 * 1024 * 1024  # 압축한 페이지 데이터의 합계
 
 # 공용키 일일 호출 캡. 공공데이터포털 일 한도 보호용. 0(기본)이면 미적용.
 # 운영(공개 remote)에서는 키 한도에 맞춰 ARCHHUB_DAILY_CALL_CAP을 설정 권장.
@@ -115,12 +118,15 @@ REORG_UNMAPPED = {
 class _TTLCache:
     """in-memory TTL+LRU 캐시 (표준 라이브러리만 — OrderedDict 기반, 신규 의존성 금지).
 
-    maxsize 초과 시 가장 오래 안 쓴 항목부터 제거(LRU). TTL 경과 항목은 get 시 폐기.
+    항목 수 또는 압축 용량 초과 시 가장 오래 안 쓴 항목부터 제거(LRU). TTL 경과 항목은 get 시 폐기.
     FastMCP가 동기 도구를 워커 스레드풀에서 돌리므로 get/set은 Lock으로 직렬화한다
     (OrderedDict의 move_to_end/popitem 동시 호출은 내부 상태를 깨뜨릴 수 있음).
     """
 
-    def __init__(self, maxsize: int = CACHE_MAX_ENTRIES, ttl: float = CACHE_TTL_S):
+    def __init__(self, maxsize: int = CACHE_MAX_ENTRIES, ttl: float = CACHE_TTL_S,
+                 max_bytes: int = CACHE_MAX_BYTES):
+        self.max_bytes = max_bytes
+        self._bytes = 0
         self.maxsize = maxsize
         self.ttl = ttl
         self._d: OrderedDict = OrderedDict()
@@ -133,17 +139,25 @@ class _TTLCache:
                 return None
             ts, val = item
             if time.monotonic() - ts > self.ttl:
-                del self._d[key]  # 만료 — 폐기
+                del self._d[key]
+                self._bytes -= sys.getsizeof(val)
                 return None
             self._d.move_to_end(key)  # LRU 갱신
             return val
 
-    def set(self, key, val) -> None:
+    def set(self, key, val: bytes) -> None:
+        size = sys.getsizeof(val)
         with self._lock:
+            old = self._d.pop(key, None)
+            if old is not None:
+                self._bytes -= sys.getsizeof(old[1])
+            if size > self.max_bytes:
+                return
             self._d[key] = (time.monotonic(), val)
-            self._d.move_to_end(key)
-            while len(self._d) > self.maxsize:
-                self._d.popitem(last=False)
+            self._bytes += size
+            while len(self._d) > self.maxsize or self._bytes > self.max_bytes:
+                _, (_, evicted) = self._d.popitem(last=False)
+                self._bytes -= sys.getsizeof(evicted)
 
 
 def _apply_reorg(df: pd.DataFrame) -> pd.DataFrame:
@@ -186,10 +200,13 @@ class ArchHubClient:
             "housing": HousingLicense(self.service_key or "x"),
         }
         self._bdong: Optional[pd.DataFrame] = None
+        self._bdong_lock = threading.Lock()
         # 페이지 반복 호출(fetch_all 최대 100p)에 keep-alive 재사용 — 페이지당 TLS 핸드셰이크 제거.
         self._session = requests.Session()
         # 응답 페이지 TTL 캐시 — 동일 조회 반복 시 외부 호출·일일 캡 절약.
         self._cache = _TTLCache()
+        # 동 전체 분석은 한 번에 최대 1만 행을 모은다. 단건 조회는 대기하지 않는다.
+        self._bulk_slots = threading.BoundedSemaphore(2)
         # data.go.kr 외부 호출 건수(프로세스 생존 동안). 공용키 일 한도 관측용.
         # 페이지당 1콜이라 fetch_all은 여러 번 증가. 정확한 잔여량은 API가 안 줘서 근사.
         self.api_calls = 0
@@ -203,12 +220,12 @@ class ArchHubClient:
 
     def bdong_table(self) -> pd.DataFrame:
         """법정동코드 테이블(현행만) 1회 로드 후 캐시. 전남광주통합특별시 새 코드를 덧씌운다."""
-        if self._bdong is None:
-            raw = self._load_bdong_json()
-            df = pd.DataFrame(raw["data"]).fillna("")
-            df = df[df["말소일자"].astype(str).str.strip() == ""].copy()
-            self._bdong = _apply_reorg(df)
-        return self._bdong
+        with self._bdong_lock:
+            if self._bdong is None:
+                df = pd.DataFrame(self._load_bdong_json()["data"]).fillna("")
+                df = df[df["말소일자"].astype(str).str.strip() == ""].copy()
+                self._bdong = _apply_reorg(df)
+            return self._bdong
 
     def _load_bdong_json(self) -> dict:
         """법정동 JSON을 디스크 캐시에서 읽고, 없으면 timeout 걸어 받아 캐시한다.
@@ -319,10 +336,26 @@ class ArchHubClient:
         if ji:
             base_params["ji"] = str(ji).strip().zfill(4)
 
+        deadline = time.monotonic() + FETCH_ALL_DEADLINE_S
+        if fetch_all and not self._bulk_slots.acquire(timeout=FETCH_ALL_DEADLINE_S):
+            raise ArchHubError("동 전체 분석 대기 시간이 초과됐습니다. 잠시 후 다시 시도하세요.")
+        try:
+            df, total = self._collect_pages(url, base_params, page_no, fetch_all, deadline)
+            if translate and len(df):
+                # 라이브러리 컬럼 매핑 재활용. 주의: PublicDataReader 1.1.1.post2는 기본개요의
+                # 건축구분코드명↔건축구분코드를 뒤바꿔 매핑한다(실측). 호출측(formatting._permit_kind)이
+                # 값이 숫자(코드값)인지로 swap을 자가 감지해 보정하므로, 라이브러리가 swap을
+                # 고쳐도 깨지지 않는다(버전 상한 불필요).
+                df = inst.translate_columns(df)
+            return df, total
+        finally:
+            if fetch_all:
+                self._bulk_slots.release()
+
+    def _collect_pages(self, url, base_params, page_no, fetch_all, deadline):
         frames: list[pd.DataFrame] = []
         page = 1 if fetch_all else page_no
         total = 0
-        deadline = time.monotonic() + FETCH_ALL_DEADLINE_S
         while True:
             params = dict(base_params, pageNo=page)
             sub, total = self._request_page(url, params)
@@ -350,12 +383,6 @@ class ArchHubClient:
         else:
             df = pd.DataFrame()
 
-        if translate and len(df):
-            # 라이브러리 컬럼 매핑 재활용. 주의: PublicDataReader 1.1.1.post2는 기본개요의
-            # 건축구분코드명↔건축구분코드를 뒤바꿔 매핑한다(실측). 호출측(formatting._permit_kind)이
-            # 값이 숫자(코드값)인지로 swap을 자가 감지해 보정하므로, 라이브러리가 swap을
-            # 고쳐도 깨지지 않는다(버전 상한 불필요).
-            df = inst.translate_columns(df)
         return df, total
 
     def _enforce_daily_cap(self) -> None:
@@ -384,8 +411,8 @@ class ArchHubClient:
         cache_key = (url, tuple(sorted((k, str(v)) for k, v in params.items() if k != "serviceKey")))
         cached = self._cache.get(cache_key)
         if cached is not None:
-            df, total = cached
-            return df.copy(), total  # 호출측 변형이 캐시를 오염시키지 않도록 사본 반환
+            item, total = json.loads(zlib.decompress(cached))
+            return pd.DataFrame(item), total
 
         self._enforce_daily_cap()
         self.api_calls += 1
@@ -427,5 +454,7 @@ class ArchHubClient:
             item = [item]
         df = pd.DataFrame(item)
         if len(df):
-            self._cache.set(cache_key, (df, total))
+            # 원본 JSON을 보관해 적중 시에도 같은 타입 추론을 거친다.
+            payload = json.dumps([item, total], ensure_ascii=False, separators=(",", ":"))
+            self._cache.set(cache_key, zlib.compress(payload.encode("utf-8"), level=1))
         return df, total
